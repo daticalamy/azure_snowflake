@@ -1,0 +1,36 @@
+####################################################################
+#  templates/prepare-snowflake-env.yml
+#
+#  Shared steps used by every job that runs a Liquibase Snowflake
+#  flow: (1) make sure the reports output directory exists, and
+#  (2) materialize the Snowflake PKI private key on the agent.
+#
+#  Usage:
+#    - template: templates/prepare-snowflake-env.yml
+#      parameters:
+#        reportsPath: '$(System.DefaultWorkingDirectory)/reports'
+#        privateKeyPath: '$(Agent.TempDirectory)/snowflake_rsa_key.pem'
+#        privateKeyVar: '$(Snowflake-PrivateKey)'
+####################################################################
+parameters:
+- name: reportsPath
+  type: string
+  default: '$(System.DefaultWorkingDirectory)/reports'
+- name: privateKeyPath
+  type: string
+  default: '$(Agent.TempDirectory)/snowflake_rsa_key.pem'
+- name: privateKeyVar
+  type: string
+  default: '$(Snowflake-PrivateKey)'
+
+steps:
+- script: |
+    mkdir -p "${{ parameters.reportsPath }}"
+  displayName: 'Ensure reports directory exists'
+
+- script: |
+    echo "$SNOWFLAKE_PRIVATE_KEY_B64" | base64 -d > "${{ parameters.privateKeyPath }}"
+    chmod 600 "${{ parameters.privateKeyPath }}"
+  displayName: 'Write Snowflake private key to temp file'
+  env:
+    SNOWFLAKE_PRIVATE_KEY_B64: ${{ parameters.privateKeyVar }}

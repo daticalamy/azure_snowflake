@@ -1,0 +1,60 @@
+##########           LIQUIBASE FLOWFILE                ##########
+##########  learn more http://docs.liquibase.com/flow  ##########
+
+globalVariables:
+  ENV: ${LB_ENV}
+  TAG: ${LB_TAG:-"0.0"}
+
+stages:
+          
+  Validate:
+    actions:
+      - type: liquibase
+        command: validate
+        
+  Status:
+    actions:
+      - type: liquibase
+        command: status
+        cmdArgs: {verbose: true, context-filter: "${ENV}"}
+        
+      - type: control
+        if: "status.changesetCount == 0"
+        command: exit
+        cmdArgs: {exitCode: 0, exitMessage: "Exiting with an error status of 0 because the database is up-to-date"}
+
+  Checks-Changelog:
+    actions:
+      - type: liquibase
+        command: checks run
+        cmdArgs: {checks-scope: changelog, changeset-filter: "PENDING"}
+        globalArgs: { reports-name: "checks-report-deploy-${ENV}-changelog.html" }
+
+  # Update-SQL:
+  #   actions:
+  #     - type: liquibase
+  #       command: update-sql
+  #       cmdArgs: {context-filter: "${ENV}"}
+  #       globalArgs: { reports-name: "update-sql-report-${ENV}.html"}
+        
+  Tag:
+    actions:
+      - type: liquibase
+        command: tag
+        cmdArgs: {tag: "${TAG}"}
+
+  Update:
+    actions:
+      - type: liquibase
+        command: update
+        cmdArgs: {context-filter: "${ENV}"}
+        globalArgs: { reports-name: "deploy-report-${ENV}.html" }
+
+## The endStage ALWAYS RUNS. 
+## So put actions here which you desire to perform whether previous stages' actions succeed or fail.
+## If you do not want any actions to ALWAYS RUN, simply delete the endStage from your flow file.
+
+endStage:
+  actions:
+    - type: liquibase
+      command: history

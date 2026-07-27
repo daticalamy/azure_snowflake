@@ -1,0 +1,57 @@
+##########           LIQUIBASE FLOWFILE                ##########
+##########  learn more http://docs.liquibase.com/flow  ##########
+
+globalVariables:
+  ENV: ${LB_ENV}
+  TAG: ${LB_TAG:-"0.0"}
+  SCHEMAS: ${LB_SCHEMAS}
+  BUCKET: ${AZURE_CONTAINER_NAME:-"snapshots"}
+  UTILITY: ${LB_UTILITY}
+  REF_USERNAME: ${LIQUIBASE_COMMAND_USERNAME}
+  REF_DATABASE: "ASDB_SANDBOX"
+  REF_SCHEMA: ${LIQUIBASE_COMMAND_DEFAULT_SCHEMA_NAME}
+
+stages:
+  Utility:
+    actions:
+    
+      - type: shell
+        command: echo 'Running ${UTILITY}'    
+    
+      - type: liquibase
+        if: "${UTILITY} == changelog-sync"
+        command: changelog-sync
+
+      - type: liquibase
+        if: "${UTILITY} == connect"
+        command: connect
+
+      - type: shell
+        if: "${UTILITY} == drift-detection"
+        command: liquibase --search-path=az://${BUCKET}/snowflake/ diff-changelog --changelog-file=changelogs/diff-changelogs/${TAG}/diffchangelog.snowflake.sql --url=offline:snowflake?snapshot=${ENV}-snapshot.json --report-name="drift-report-${ENV}.html" --schemas=${SCHEMAS} --ignore-missing-references=true --reference-url="jdbc:snowflake://EGTCZUV-CS.snowflakecomputing.com/?db=${REF_DATABASE}&schema=${REF_SCHEMA}" --reference-username=${REF_USERNAME}
+        
+      - type: shell
+        if: "${UTILITY} == generate-changelog"
+        command: python3 templates/export_snowflake_ddl.py
+
+      - type: liquibase
+        if: "${UTILITY} == history"
+        command: history
+
+      - type: liquibase
+        if: "${UTILITY} == release-locks"
+        command: release-locks
+
+      - type: liquibase
+        if: "${UTILITY} == snapshot"
+        command: snapshot
+        cmdArgs: {  snapshot-format: json, schemas: "${SCHEMAS}", ignore-missing-references: true}
+        globalArgs: { output-file: 'az://${BUCKET}/snowflake/${ENV}-snapshot.json' }
+
+      - type: shell
+        if: "${UTILITY} == snapshot"
+        command: echo 'Snapshot saved to az://${BUCKET}/snowflake/${ENV}-snapshot.json'
+
+      - type: liquibase
+        if: "${UTILITY} == status"
+        command: status

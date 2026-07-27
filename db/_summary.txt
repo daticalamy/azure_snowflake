@@ -1,0 +1,9 @@
+DDL export summary for database: ASDB
+
+tables: 10
+stages: 1
+procedures: 1
+functions: 1
+sequences: 1
+
+Errors: 0

@@ -1,0 +1,7 @@
+logs/
+reports/
+snapshots/
+liquibase.properties
+data/
+.liquibase/
+artifacts/

@@ -1,0 +1,9 @@
+variables:
+   Project.Name: LiquibaseSecure
+   Application.Name: App_ABC
+   Git.Repository: LiquibaseSnowflake
+   Agent.PoolName: CS-Linux
+   JFrog.EndPoint: 
+   JFrog.Repository: 
+   App.Version: $(Build.BuildId)
+   Source.Branch: $(Build.SourceBranchName)

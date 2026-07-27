@@ -1,0 +1,276 @@
+####################################################################
+#  azure-pipelines.yml
+#
+#  Azure Pipeline for Liquibase Secure Snowflake deployment.
+#####################################################################
+pr:
+  branches:
+    include:
+    - '*'
+
+trigger:
+  branches:
+    include:
+    - '*'
+
+name: $(Application.Name)-$(Build.BuildId)
+
+# Use the Liquibase_Variables variable group to get credentials from Azure key vault
+# https://learn.microsoft.com/en-us/azure/devops/pipelines/library/variable-groups?view=azure-devops&tabs=yaml#use-a-variable-group
+
+variables:
+- template: ./variables.yml
+- group: Liquibase_Secure_Variable_Group
+
+parameters:
+- name: runUtilities
+  displayName: 'Run Utilities Flow (manual only)'
+  type: boolean
+  default: false
+- name: utilitiesEnv
+  displayName: 'Utilities Target Environment'
+  type: string
+  default: 'TEST'
+  values:
+  - TEST
+  - PROD
+- name: utility
+  displayName: 'Utility to Run'
+  type: string
+  default: 'connect'
+  values:
+  - connect
+  - changelog-sync
+  - drift-detection
+  - generate-changelog
+  - history
+  - release-locks
+  - snapshot
+  - status
+
+# NOTE: Confirm that the Agent.PoolName variable (in variables.yml) points to
+# a self-hosted pool made up of LINUX agents. This YAML change alone does not
+# move you to Linux if that variable still resolves to a Windows pool name.
+pool:
+   name: $(Agent.PoolName)
+
+stages:
+
+- stage: Build
+  condition: and(ne('${{ parameters.runUtilities }}', 'true'), ne(variables['Build.SourceBranchName'], 'utilities'))
+  jobs:
+  # SNOWFLAKE BUILD PORTION
+  - job: BuildSnowflake
+    displayName: Build (Deploy to TEST)
+    workspace:
+      clean: all
+    steps:
+    - checkout: self
+      persistCredentials: true
+      clean: true
+
+    - template: templates/prepare-snowflake-env.yml
+      parameters:
+        reportsPath: '$(System.DefaultWorkingDirectory)/reports'
+        privateKeyPath: '$(Agent.TempDirectory)/snowflake_rsa_key.pem'
+        privateKeyVar: '$(Snowflake-PrivateKey)'
+
+    - script: liquibase flow --flow-file=liquibase-build.flowfile.yaml
+      displayName: 'Liquibase Build'
+      env:
+        LIQUIBASE_LICENSE_KEY: $(Liquibase-Key)
+        LIQUIBASE_COMMAND_URL: jdbc:snowflake://EGTCZUV-CS.snowflakecomputing.com/?user=ASMITH&warehouse=SANDBOX_WH&db=ASDB&schema=SCHEMA_A
+        LIQUIBASE_SEARCH_PATH: flowfiles,checks,changelogs
+        LIQUIBASE_COMMAND_CHANGELOG_FILE: rootchangelog.sql
+        LIQUIBASE_REPORTS_PATH: reports
+        LB_ENV: TEST
+        LB_TAG: $(Build.BuildNumber)
+        LIQUIBASE_DBCLHISTORY_ENABLED: true
+        LIQUIBASE_COMMAND_USERNAME: $(Liquibase-Snowflake-Username)
+        # LIQUIBASE_COMMAND_PASSWORD: $(Liquibase-Snowflake-Password)
+        LIQUIBASE_SNOWFLAKE_AUTH_TYPE: PKI
+        LIQUIBASE_SNOWFLAKE_AUTH_PRIVATE_KEY_PATH: $(Agent.TempDirectory)/snowflake_rsa_key.pem
+        SNOWFLAKE_PRIVATE_KEY_PATH: $(Agent.TempDirectory)/snowflake_rsa_key.pem
+        LB_SCHEMAS: SCHEMA_A,SCHEMA_B
+        LIQUIBASE_LIQUIBASE_SCHEMA_NAME: SCHEMA_A
+        LIQUIBASE_COMMAND_DEFAULT_SCHEMA_NAME: SCHEMA_A
+        # Azure Storage settings for uploading snapshots to Azure Blob Storage
+        LIQUIBASE_AZURE_STORAGE_ACCOUNT: cssnapshots
+        AZURE_TENANT_ID: $(Azure-Tenant-ID)
+        AZURE_CLIENT_ID: $(Azure-Client-ID)
+        AZURE_CLIENT_SECRET: $(Azure-Client-Secret)
+        AZURE_CONTAINER_NAME: snapshots        
+
+    # Compress files into .zip
+    - task: ArchiveFiles@2
+      condition: always()
+      inputs:
+        rootFolderOrFile: '$(System.DefaultWorkingDirectory)/reports'
+        includeRootFolder: true
+        archiveType: 'zip'
+        archiveFile: '$(System.DefaultWorkingDirectory)/artifacts/$(Application.Name)-Snowflake-$(Build.BuildId).zip'
+
+    # If using Azure Artifacts
+    - upload: $(System.DefaultWorkingDirectory)/artifacts/$(Application.Name)-Snowflake-$(Build.BuildId).zip
+      artifact: $(Application.Name)-Snowflake
+      condition: always()
+
+    # Commit and push any generated/changed files back to the repo
+    - script: |
+        set -e
+        cd "$(System.DefaultWorkingDirectory)"
+
+        git config user.email "azuredevops@$(System.CollectionUri)"
+        git config user.name "Azure DevOps Pipeline"
+
+        # Fetch the branch explicitly, since checkout leaves us in detached HEAD
+        git fetch origin $(Build.SourceBranchName)
+        git checkout -B $(Build.SourceBranchName) origin/$(Build.SourceBranchName)
+
+        git add -A
+
+        if git diff --cached --quiet; then
+          echo "No changes to commit."
+        else
+          git commit -m "Automated commit from pipeline build $(Build.BuildId) [skip ci]"
+          git push origin HEAD:$(Build.SourceBranchName)
+        fi
+      displayName: 'Commit and push changes to repo'
+      condition: always()
+
+- stage: Deploy_to_Snowflake_Prod
+  dependsOn: Build
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment:
+    displayName: Deploy to Snowflake Prod
+    environment: Snowflake-prod
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+            persistCredentials: true
+            clean: true
+
+          - template: templates/prepare-snowflake-env.yml
+            parameters:
+              reportsPath: '$(System.DefaultWorkingDirectory)/reports'
+              privateKeyPath: '$(Agent.TempDirectory)/snowflake_rsa_key.pem'
+              privateKeyVar: '$(Snowflake-PrivateKey)'
+
+          - script: liquibase flow --flow-file=liquibase-deploy.flowfile.yaml
+            env:
+              LIQUIBASE_LICENSE_KEY: $(Liquibase-Key)
+              LIQUIBASE_COMMAND_URL: jdbc:snowflake://EGTCZUV-CS.snowflakecomputing.com/?db=ASDB_PROD&schema=SCHEMA_A
+              LIQUIBASE_COMMAND_CHANGELOG_FILE: rootchangelog.sql
+              LIQUIBASE_SEARCH_PATH: flowfiles,checks,changelogs
+              LB_ENV: QA
+              LB_TAG: $(Build.BuildNumber)
+              LIQUIBASE_DBCLHISTORY_ENABLED: true
+              LIQUIBASE_REPORTS_PATH: reports
+              LIQUIBASE_COMMAND_USERNAME: $(Liquibase-Snowflake-Username)
+              LIQUIBASE_LIQUIBASE_SCHEMA_NAME: SCHEMA_A
+              LIQUIBASE_COMMAND_DEFAULT_SCHEMA_NAME: SCHEMA_A
+              LIQUIBASE_SNOWFLAKE_AUTH_TYPE: PKI
+              LIQUIBASE_SNOWFLAKE_AUTH_PRIVATE_KEY_PATH: $(Agent.TempDirectory)/snowflake_rsa_key.pem
+            displayName: Deploy to Snowflake Prod
+
+          # Compress files into .zip
+          - task: ArchiveFiles@2
+            condition: and(succeeded(), eq( variables['Build.SourceBranchName'], 'main'))
+            inputs:
+              rootFolderOrFile: '$(System.DefaultWorkingDirectory)/reports'
+              includeRootFolder: true
+              archiveType: 'zip'
+              archiveFile: '$(System.DefaultWorkingDirectory)/artifacts/$(Application.Name)-Snowflake-Deploy-PROD-$(Build.BuildId).zip'
+
+          # If using Azure Artifacts
+          - upload: $(System.DefaultWorkingDirectory)/artifacts/$(Application.Name)-Snowflake-Deploy-PROD-$(Build.BuildId).zip
+            artifact: $(Application.Name)-Snowflake-Deploy-PROD
+            condition: and(succeeded(), eq( variables['Build.SourceBranchName'], 'main'))
+
+- stage: Utilities
+  dependsOn: []   # doesn't need Build/Deploy to have run first
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'Manual'), eq('${{ parameters.runUtilities }}', 'true'))
+  jobs:
+  - job: RunUtilities
+    displayName: Run Liquibase Utilities
+    workspace:
+      clean: all
+    steps:
+    - checkout: self
+      persistCredentials: true
+      clean: true
+
+    - template: templates/prepare-snowflake-env.yml
+      parameters:
+        reportsPath: '$(System.DefaultWorkingDirectory)/reports'
+        privateKeyPath: '$(Agent.TempDirectory)/snowflake_rsa_key.pem'
+        privateKeyVar: '$(Snowflake-PrivateKey)'
+
+    - script: liquibase flow --flow-file=liquibase-utilities.flowfile.yaml
+      displayName: 'Liquibase Utilities'
+      env:
+        LIQUIBASE_LICENSE_KEY: $(Liquibase-Key)
+        ${{ if eq(parameters.utilitiesEnv, 'PROD') }}:
+          LIQUIBASE_COMMAND_URL: jdbc:snowflake://EGTCZUV-CS.snowflakecomputing.com/?db=ASDB_PROD&schema=SCHEMA_A
+        ${{ else }}:
+          LIQUIBASE_COMMAND_URL: jdbc:snowflake://EGTCZUV-CS.snowflakecomputing.com/?db=ASDB&schema=SCHEMA_A
+        LIQUIBASE_SEARCH_PATH: flowfiles,checks,changelogs
+        LIQUIBASE_COMMAND_CHANGELOG_FILE: rootchangelog.sql
+        LIQUIBASE_REPORTS_PATH: reports
+        LB_ENV: ${{ parameters.utilitiesEnv }}
+        LB_TAG: $(Build.BuildNumber)
+        LIQUIBASE_DBCLHISTORY_ENABLED: true
+        LIQUIBASE_COMMAND_USERNAME: $(Liquibase-Snowflake-Username)
+        LIQUIBASE_SNOWFLAKE_AUTH_TYPE: PKI
+        LIQUIBASE_SNOWFLAKE_AUTH_PRIVATE_KEY_PATH: $(Agent.TempDirectory)/snowflake_rsa_key.pem
+        SNOWFLAKE_PRIVATE_KEY_PATH: $(Agent.TempDirectory)/snowflake_rsa_key.pem
+        LB_SCHEMAS: SCHEMA_A,SCHEMA_B
+        LIQUIBASE_LIQUIBASE_SCHEMA_NAME: SCHEMA_A
+        LIQUIBASE_COMMAND_DEFAULT_SCHEMA_NAME: SCHEMA_A
+        LB_UTILITY: ${{ parameters.utility }}
+        # Azure Storage settings for uploading snapshots to Azure Blob Storage
+        LIQUIBASE_AZURE_STORAGE_ACCOUNT: cssnapshots
+        AZURE_TENANT_ID: $(Azure-Tenant-ID)
+        AZURE_CLIENT_ID: $(Azure-Client-ID)
+        AZURE_CLIENT_SECRET: $(Azure-Client-Secret)
+        AZURE_CONTAINER_NAME: snapshots
+
+    # Compress files into .zip
+    - task: ArchiveFiles@2
+      condition: always()
+      inputs:
+        rootFolderOrFile: '$(System.DefaultWorkingDirectory)/reports'
+        includeRootFolder: true
+        archiveType: 'zip'
+        archiveFile: '$(System.DefaultWorkingDirectory)/artifacts/$(Application.Name)-Snowflake-$(Build.BuildId).zip'
+
+    # If using Azure Artifacts
+    - upload: $(System.DefaultWorkingDirectory)/artifacts/$(Application.Name)-Snowflake-$(Build.BuildId).zip
+      artifact: $(Application.Name)-Snowflake
+      condition: always()
+
+    # Commit and push any generated/changed files back to the repo
+    - script: |
+        set -e
+        cd "$(System.DefaultWorkingDirectory)"
+
+        git config user.email "azuredevops@$(System.CollectionUri)"
+        git config user.name "Azure DevOps Pipeline"
+
+        # Fetch the branch explicitly, since checkout leaves us in detached HEAD
+        git fetch origin $(Build.SourceBranchName)
+        git checkout -B $(Build.SourceBranchName) origin/$(Build.SourceBranchName)
+
+        git add -A
+
+        if git diff --cached --quiet; then
+          echo "No changes to commit."
+        else
+          git commit -m "Automated commit from pipeline utility $(Build.BuildId) [skip ci]"
+          git push origin HEAD:$(Build.SourceBranchName)
+        fi
+      displayName: 'Commit and push changes to repo'
+      condition: always()

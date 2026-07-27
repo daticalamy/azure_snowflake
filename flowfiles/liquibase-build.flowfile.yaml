@@ -1,0 +1,89 @@
+##########           LIQUIBASE FLOWFILE                ##########
+##########  learn more http://docs.liquibase.com/flow  ##########
+
+## Note: Any command which fails in any stage below result in the command stopping, and endStage being run.
+## A flow file can have one or more stages, each with multiple "actions", 
+## or your flow file can have multiple stages with fewer actions in each stage.
+globalVariables:
+  ENV: ${LB_ENV}
+  TAG: ${LB_TAG:-"0.0"}
+  SCHEMAS: ${LB_SCHEMAS}
+  BUCKET: ${AZURE_CONTAINER_NAME:-"snapshots"}
+  REF_USERNAME: ${LIQUIBASE_COMMAND_USERNAME}
+#  REF_PASSWORD: ${LIQUIBASE_COMMAND_PASSWORD}
+  REF_DATABASE: "ASDB_SANDBOX"
+  REF_SCHEMA: ${LIQUIBASE_COMMAND_DEFAULT_SCHEMA_NAME}
+  
+stages:
+  PopulateChanges:
+    actions:
+      - type: shell
+        command: liquibase --search-path=az://${BUCKET}/snowflake/ diff-changelog --changelog-file=changelogs/diff-changelogs/${TAG}/diffchangelog.snowflake.sql --url=offline:snowflake?snapshot=${ENV}-snapshot.json --report-name="drift-report-${ENV}.html" --schemas=${SCHEMAS} --ignore-missing-references=true --reference-url="jdbc:snowflake://EGTCZUV-CS.snowflakecomputing.com/?db=${REF_DATABASE}&schema=${REF_SCHEMA}" --reference-username=${REF_USERNAME}
+
+  Validate:
+    actions:
+      - type: liquibase
+        command: validate
+
+  Status:
+    actions:
+      - type: liquibase
+        command: status
+        cmdArgs: {verbose: true, context-filter: "${ENV}"}
+        
+      - type: control
+        if: "status.changesetCount == 0"
+        command: exit
+        cmdArgs: {exitCode: 0, exitMessage: "Exiting with an error status of 0 because the database is up-to-date"}
+
+  Checks-Changelog:
+    actions:
+      - type: liquibase
+        command: checks run
+        cmdArgs: {checks-scope: changelog, changeset-filter: "PENDING"}
+        globalArgs: { reports-name: "checks-report-build-changelog.html"}
+
+  # Update-SQL:
+  #   actions:
+  #     - type: liquibase
+  #       command: update-sql
+  #       globalArgs: { reports-name: "update-sql-report.html"}
+
+  Tag:
+    actions:
+      - type: liquibase
+        command: tag
+        cmdArgs: {tag: "${TAG}"}
+
+  Update:
+    actions:
+      - type: liquibase
+        command: update
+        globalArgs: { reports-name: "build-report.html"}
+
+## The endStage ALWAYS RUNS. 
+## So put actions here which you desire to perform whether previous stages' actions succeed or fail.
+## If you do not want any actions to ALWAYS RUN, simply delete the endStage from your flow file.
+
+endStage:
+  actions:
+    - type: liquibase
+      command: history
+
+    # - type: liquibase
+    #   command: generate-changelog
+    #   cmdArgs: { changelog-file: 'db/${ENV}-changelog.snowflake.sql', overwrite-output-file: "true", schemas: "${SCHEMAS}", object-changelogs: "all", include-schema: "true" }
+
+    # - type: shell
+    #   command: echo 'Generate Changelog saved to db/${ENV}-changelog.snowflake.sql'
+
+    - type: shell
+      command: python3 templates/export_snowflake_ddl.py 
+
+    - type: liquibase
+      command: snapshot
+      cmdArgs: {  snapshot-format: json, schemas: "${SCHEMAS}", ignore-missing-references: true}
+      globalArgs: { output-file: 'az://${BUCKET}/snowflake/${ENV}-snapshot.json' }
+        
+    - type: shell
+      command: echo 'Snapshot saved to az://${BUCKET}/snowflake/${ENV}-snapshot.json'
